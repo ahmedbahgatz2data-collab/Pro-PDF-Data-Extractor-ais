@@ -19,6 +19,7 @@ import {
   createPdfWorker,
 } from './utils/pdfExtractor';
 import { UserGuideModal } from './components/UserGuideModal';
+import { UpdateBanner } from './components/UpdateBanner';
 import {
   loadFileMetasFromDB,
   loadSingleFileFromDB,
@@ -543,6 +544,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-800 dark:text-slate-100 flex flex-col font-sans selection:bg-blue-200 dark:selection:bg-blue-800 transition-colors duration-200">
+      <UpdateBanner />
       {/* Application Header */}
       <header className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 sticky top-0 z-30 shadow-xs">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
@@ -859,6 +861,15 @@ export default function App() {
             <span>Status: <b className="text-emerald-400">Ready</b></span>
           </div>
           <div className="flex items-center gap-3 text-[11px]">
+            {typeof window !== 'undefined' && window.desktopAPI?.isDesktop && (
+              <button
+                type="button"
+                onClick={() => window.desktopAPI?.checkForUpdates()}
+                className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold transition-colors cursor-pointer"
+              >
+                Check Updates
+              </button>
+            )}
             <span className="text-slate-300 font-medium">
               Pro PDF Data Extractor &copy; Developed by ENG Ahmed Bahgat
             </span>

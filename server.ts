@@ -4,7 +4,6 @@ import http from "http";
 import https from "https";
 import dns from "dns/promises";
 import net from "net";
-import { createServer as createViteServer } from "vite";
 
 type ProxyErrorCode =
   | "NETWORK_TIMEOUT"
@@ -861,7 +860,8 @@ async function handlePdfProxy(req: express.Request, res: express.Response) {
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = process.env.PORT !== undefined ? Number(process.env.PORT) : 3000;
+  const HOST = process.env.HOST || "0.0.0.0";
 
   app.use(express.json());
 
@@ -874,23 +874,30 @@ async function startServer() {
     res.json({ status: "ok" });
   });
 
-  // Vite middleware for development
+  // Vite middleware for development (lazy dynamic import so production desktop builds do not need vite)
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.join(process.cwd(), "dist");
+    const distPath = process.env.STATIC_DIST_DIR || path.join(process.cwd(), "dist");
     app.use(express.static(distPath));
     app.get("*", (req, res) => {
       res.sendFile(path.join(distPath, "index.html"));
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server running on http://0.0.0.0:${PORT}`);
+  const server = app.listen(PORT, HOST, () => {
+    const addr = server.address();
+    const actualPort = typeof addr === "object" && addr ? addr.port : PORT;
+    if (process.env.ELECTRON_MODE === "1") {
+      console.log(`READY_PORT:${actualPort}`);
+    } else {
+      console.log(`Server running on http://${HOST}:${actualPort}`);
+    }
   });
 }
 

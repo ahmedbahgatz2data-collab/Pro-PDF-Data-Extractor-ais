@@ -1,0 +1,37 @@
+appId: com.ahmedbahgat.propdfextractor
+productName: Pro PDF Data Extractor
+copyright: Copyright © ENG Ahmed Bahgat
+asar: false
+
+directories:
+  output: release
+
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+  - "!src/**/*"
+  - "!server.ts"
+  - "!release/**/*"
+  - "!.github/**/*"
+  - "!assets/**/*"
+  - "!*.md"
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: "${productName}-Setup-${version}.${ext}"
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Pro PDF Data Extractor
+
+publish:
+  provider: github
+  releaseType: release
