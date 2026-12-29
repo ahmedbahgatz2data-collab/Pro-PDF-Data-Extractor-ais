@@ -44,6 +44,8 @@ import {
   Download,
   Sun,
   Moon,
+  Pause,
+  Play,
 } from 'lucide-react';
 
 export default function App() {
@@ -55,6 +57,7 @@ export default function App() {
   const [keywordLineOffset, setKeywordLineOffset] = useState<number>(1);
   const [keywordLineCount, setKeywordLineCount] = useState<number>(1);
   const [keywordLineSeparator, setKeywordLineSeparator] = useState<KeywordLineSeparator>('newline');
+  const [includeKeywordLine, setIncludeKeywordLine] = useState<boolean>(false);
   const [scanMode, setScanMode] = useState<ScanMode>('all_pages');
 
   // Theme State (light | dark) - Default to 'dark'
@@ -69,6 +72,8 @@ export default function App() {
   });
 
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
+  const [isExtractPaused, setIsExtractPaused] = useState<boolean>(false);
+  const [hideResultsDuringRun, setHideResultsDuringRun] = useState<boolean>(false);
   const [progressPercent, setProgressPercent] = useState<number>(0);
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [processingTimeSec, setProcessingTimeSec] = useState<string>('');
@@ -78,6 +83,8 @@ export default function App() {
   const [isUserGuideOpen, setIsUserGuideOpen] = useState<boolean>(false);
 
   const isAbortedRef = useRef<boolean>(false);
+  const isExtractPausedRef = useRef<boolean>(false);
+  const savePrefsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Sync Theme with DOM & LocalStorage
   useEffect(() => {
@@ -107,6 +114,7 @@ export default function App() {
       const kwOffset = localStorage.getItem('pdf_keyword_offset');
       const kwCount = localStorage.getItem('pdf_keyword_count');
       const kwSep = localStorage.getItem('pdf_keyword_sep') as KeywordLineSeparator | null;
+      const kwIncludeLine = localStorage.getItem('pdf_keyword_include_line');
       const scan = localStorage.getItem('pdf_scan_mode') as ScanMode | null;
 
       if (mode) setExtractMode(mode);
@@ -135,6 +143,9 @@ export default function App() {
       if (kwSep === 'newline' || kwSep === 'space' || kwSep === 'pipe') {
         setKeywordLineSeparator(kwSep);
       }
+      if (kwIncludeLine === 'true' || kwIncludeLine === 'false') {
+        setIncludeKeywordLine(kwIncludeLine === 'true');
+      }
       if (scan) setScanMode(scan);
     } catch (e) {
       console.warn('LocalStorage unavailable:', e);
@@ -160,8 +171,8 @@ export default function App() {
     });
   }, []);
 
-  // Save preferences
-  const savePreferences = (
+  // Debounced persistence to localStorage so typing/toggling stays fast
+  const writePreferencesNow = (
     mode: ExtractMode,
     input: string,
     scan: ScanMode,
@@ -169,7 +180,8 @@ export default function App() {
     kwTarget?: KeywordMatchTarget,
     kwOffset?: number,
     kwCount?: number,
-    kwSep?: KeywordLineSeparator
+    kwSep?: KeywordLineSeparator,
+    kwIncludeLine?: boolean
   ) => {
     try {
       localStorage.setItem('pdf_extract_mode', mode);
@@ -189,11 +201,48 @@ export default function App() {
       if (kwSep !== undefined) {
         localStorage.setItem('pdf_keyword_sep', kwSep);
       }
+      if (kwIncludeLine !== undefined) {
+        localStorage.setItem('pdf_keyword_include_line', String(kwIncludeLine));
+      }
       localStorage.setItem('pdf_scan_mode', scan);
     } catch (e) {
       console.warn('Failed to save preferences:', e);
     }
   };
+
+  const savePreferences = (
+    mode: ExtractMode,
+    input: string,
+    scan: ScanMode,
+    kwInput?: string,
+    kwTarget?: KeywordMatchTarget,
+    kwOffset?: number,
+    kwCount?: number,
+    kwSep?: KeywordLineSeparator,
+    kwIncludeLine?: boolean,
+    immediate = false
+  ) => {
+    if (savePrefsTimerRef.current) {
+      clearTimeout(savePrefsTimerRef.current);
+      savePrefsTimerRef.current = null;
+    }
+    if (immediate) {
+      writePreferencesNow(mode, input, scan, kwInput, kwTarget, kwOffset, kwCount, kwSep, kwIncludeLine);
+      return;
+    }
+    savePrefsTimerRef.current = setTimeout(() => {
+      writePreferencesNow(mode, input, scan, kwInput, kwTarget, kwOffset, kwCount, kwSep, kwIncludeLine);
+      savePrefsTimerRef.current = null;
+    }, 250);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (savePrefsTimerRef.current) {
+        clearTimeout(savePrefsTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleFilesAdded = (newMetas: QueuedFileMeta[]) => {
     setQueuedFiles((prev) => {
@@ -222,8 +271,29 @@ export default function App() {
     clearExtractedDataFromDB();
   };
 
+  const checkExtractPauseOrCancel = async (): Promise<boolean> => {
+    while (isExtractPausedRef.current && !isAbortedRef.current) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    return isAbortedRef.current;
+  };
+
+  const pauseProcessing = () => {
+    isExtractPausedRef.current = true;
+    setIsExtractPaused(true);
+    setStatusMessage('Extraction paused by user.');
+  };
+
+  const resumeProcessing = () => {
+    isExtractPausedRef.current = false;
+    setIsExtractPaused(false);
+    setStatusMessage('Resuming extraction...');
+  };
+
   const abortProcessing = () => {
     isAbortedRef.current = true;
+    isExtractPausedRef.current = false;
+    setIsExtractPaused(false);
     setStatusMessage('Operation cancelled by user.');
     setIsProcessing(false);
   };
@@ -250,9 +320,13 @@ export default function App() {
       keywordTarget,
       keywordLineOffset,
       keywordLineCount,
-      keywordLineSeparator
+      keywordLineSeparator,
+      includeKeywordLine,
+      true
     );
     isAbortedRef.current = false;
+    isExtractPausedRef.current = false;
+    setIsExtractPaused(false);
     setIsProcessing(true);
     setProgressPercent(0);
     setStatusMessage('Starting memory-optimized extraction engine...');
@@ -271,8 +345,8 @@ export default function App() {
     let completedCount = 0;
     const startTime = performance.now();
 
-    // Reusable PDFWorker pool + disableFontFace lets us run 3-6 parallel workers with low RAM & zero worker respawn overhead
-    const CONCURRENCY_LIMIT = Math.min(6, Math.max(3, navigator.hardwareConcurrency || 4));
+    // Reusable PDFWorker pool + disableFontFace lets us run up to 8 parallel workers with low RAM & zero worker respawn overhead
+    const CONCURRENCY_LIMIT = Math.min(8, Math.max(3, navigator.hardwareConcurrency || 4));
     const workerCount = Math.min(CONCURRENCY_LIMIT, totalFiles);
     let lastProgressPaint = 0;
 
@@ -281,7 +355,7 @@ export default function App() {
       targetRows: ExtractedRow[],
       sharedWorker?: ReturnType<typeof createPdfWorker>
     ) {
-      if (isAbortedRef.current) return;
+      if (await checkExtractPauseOrCancel()) return;
       let file: File | null = null;
       try {
         // Fetch ONLY this single Blob from IndexedDB right when needed
@@ -289,7 +363,7 @@ export default function App() {
 
         // Fallback: if Blob was evicted from storage and sourceUrl exists, fetch on-demand
         if (!file && meta.sourceUrl) {
-          const resp = await fetch(`/api/proxy-pdf?url=${encodeURIComponent(meta.sourceUrl)}`);
+          const resp = await fetch(`/api/fetch-pdf?url=${encodeURIComponent(meta.sourceUrl)}`);
           if (resp.ok) {
             const blob = await resp.blob();
             file = new File([blob], meta.name, { type: 'application/pdf' });
@@ -338,7 +412,8 @@ export default function App() {
                 keywordTarget,
                 keywordLineOffset,
                 keywordLineCount,
-                keywordLineSeparator
+                keywordLineSeparator,
+                includeKeywordLine
               );
               if (matches.length > 0) {
                 matches.forEach((matchValue, occurrenceIdx) => {
@@ -383,7 +458,8 @@ export default function App() {
                 keywordTarget,
                 keywordLineOffset,
                 keywordLineCount,
-                keywordLineSeparator
+                keywordLineSeparator,
+                includeKeywordLine
               );
               rowResult[`KW: ${kw}`] = matches.length > 0 ? matches.join(' | ') : '[Not Found]';
             });
@@ -418,10 +494,14 @@ export default function App() {
     async function workerLoop() {
       const sharedWorker = createPdfWorker();
       try {
-        while (!isAbortedRef.current) {
+        while (true) {
+          if (await checkExtractPauseOrCancel()) break;
           const idx = nextFileIndex++;
           if (idx >= totalFiles) break;
           await processSingleFile(metasToUse[idx], resultsByFile[idx], sharedWorker);
+          // Yield to event loop after every file so progress UI, Pause, and Cancel remain responsive
+          await new Promise((r) => setTimeout(r, 0));
+          if (await checkExtractPauseOrCancel()) break;
         }
       } finally {
         try {
@@ -446,6 +526,8 @@ export default function App() {
       await saveExtractedDataToDB(results, timeInSeconds);
     }
 
+    isExtractPausedRef.current = false;
+    setIsExtractPaused(false);
     setIsProcessing(false);
   };
 
@@ -457,7 +539,7 @@ export default function App() {
     }
   };
 
-  const workerThreads = Math.min(6, Math.max(3, navigator.hardwareConcurrency || 4));
+  const workerThreads = Math.min(8, Math.max(3, navigator.hardwareConcurrency || 4));
 
   return (
     <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-800 dark:text-slate-100 flex flex-col font-sans selection:bg-blue-200 dark:selection:bg-blue-800 transition-colors duration-200">
@@ -546,42 +628,47 @@ export default function App() {
               extractMode={extractMode}
               onExtractModeChange={(m) => {
                 setExtractMode(m);
-                savePreferences(m, targetInput, scanMode, targetKeywordsInput, keywordTarget, keywordLineOffset, keywordLineCount, keywordLineSeparator);
+                savePreferences(m, targetInput, scanMode, targetKeywordsInput, keywordTarget, keywordLineOffset, keywordLineCount, keywordLineSeparator, includeKeywordLine);
               }}
               targetInput={targetInput}
               onTargetInputChange={(val) => {
                 setTargetInput(val);
-                savePreferences(extractMode, val, scanMode, targetKeywordsInput, keywordTarget, keywordLineOffset, keywordLineCount, keywordLineSeparator);
+                savePreferences(extractMode, val, scanMode, targetKeywordsInput, keywordTarget, keywordLineOffset, keywordLineCount, keywordLineSeparator, includeKeywordLine);
               }}
               targetKeywordsInput={targetKeywordsInput}
               onTargetKeywordsInputChange={(val) => {
                 setTargetKeywordsInput(val);
-                savePreferences(extractMode, targetInput, scanMode, val, keywordTarget, keywordLineOffset, keywordLineCount, keywordLineSeparator);
+                savePreferences(extractMode, targetInput, scanMode, val, keywordTarget, keywordLineOffset, keywordLineCount, keywordLineSeparator, includeKeywordLine);
               }}
               keywordTarget={keywordTarget}
               onKeywordTargetChange={(kt) => {
                 setKeywordTarget(kt);
-                savePreferences(extractMode, targetInput, scanMode, targetKeywordsInput, kt, keywordLineOffset, keywordLineCount, keywordLineSeparator);
+                savePreferences(extractMode, targetInput, scanMode, targetKeywordsInput, kt, keywordLineOffset, keywordLineCount, keywordLineSeparator, includeKeywordLine);
               }}
               keywordLineOffset={keywordLineOffset}
               onKeywordLineOffsetChange={(offset) => {
                 setKeywordLineOffset(offset);
-                savePreferences(extractMode, targetInput, scanMode, targetKeywordsInput, keywordTarget, offset, keywordLineCount, keywordLineSeparator);
+                savePreferences(extractMode, targetInput, scanMode, targetKeywordsInput, keywordTarget, offset, keywordLineCount, keywordLineSeparator, includeKeywordLine);
               }}
               keywordLineCount={keywordLineCount}
               onKeywordLineCountChange={(cnt) => {
                 setKeywordLineCount(cnt);
-                savePreferences(extractMode, targetInput, scanMode, targetKeywordsInput, keywordTarget, keywordLineOffset, cnt, keywordLineSeparator);
+                savePreferences(extractMode, targetInput, scanMode, targetKeywordsInput, keywordTarget, keywordLineOffset, cnt, keywordLineSeparator, includeKeywordLine);
               }}
               keywordLineSeparator={keywordLineSeparator}
               onKeywordLineSeparatorChange={(sep) => {
                 setKeywordLineSeparator(sep);
-                savePreferences(extractMode, targetInput, scanMode, targetKeywordsInput, keywordTarget, keywordLineOffset, keywordLineCount, sep);
+                savePreferences(extractMode, targetInput, scanMode, targetKeywordsInput, keywordTarget, keywordLineOffset, keywordLineCount, sep, includeKeywordLine);
+              }}
+              includeKeywordLine={includeKeywordLine}
+              onIncludeKeywordLineChange={(inc) => {
+                setIncludeKeywordLine(inc);
+                savePreferences(extractMode, targetInput, scanMode, targetKeywordsInput, keywordTarget, keywordLineOffset, keywordLineCount, keywordLineSeparator, inc);
               }}
               scanMode={scanMode}
               onScanModeChange={(s) => {
                 setScanMode(s);
-                savePreferences(extractMode, targetInput, s, targetKeywordsInput, keywordTarget, keywordLineOffset, keywordLineCount, keywordLineSeparator);
+                savePreferences(extractMode, targetInput, s, targetKeywordsInput, keywordTarget, keywordLineOffset, keywordLineCount, keywordLineSeparator, includeKeywordLine);
               }}
               disabled={isProcessing}
             />
@@ -649,14 +736,37 @@ export default function App() {
                 </button>
 
                 {isProcessing && (
-                  <button
-                    id="btnCancel"
-                    onClick={abortProcessing}
-                    className="btn-cancel px-5 py-3.5 bg-red-600 hover:bg-red-700 text-white rounded-xl font-semibold text-sm transition-colors flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
-                  >
-                    <XCircle className="w-4 h-4" />
-                    Cancel
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={isExtractPaused ? resumeProcessing : pauseProcessing}
+                      className={`px-4 py-3.5 text-white rounded-xl font-semibold text-sm transition-colors flex items-center justify-center gap-1.5 cursor-pointer shadow-sm ${
+                        isExtractPaused
+                          ? 'bg-emerald-600 hover:bg-emerald-700'
+                          : 'bg-amber-500 hover:bg-amber-600'
+                      }`}
+                    >
+                      {isExtractPaused ? (
+                        <>
+                          <Play className="w-4 h-4" />
+                          Resume
+                        </>
+                      ) : (
+                        <>
+                          <Pause className="w-4 h-4" />
+                          Pause
+                        </>
+                      )}
+                    </button>
+                    <button
+                      id="btnCancel"
+                      onClick={abortProcessing}
+                      className="btn-cancel px-5 py-3.5 bg-red-600 hover:bg-red-700 text-white rounded-xl font-semibold text-sm transition-colors flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
+                    >
+                      <XCircle className="w-4 h-4" />
+                      Cancel
+                    </button>
+                  </>
                 )}
 
                 {queuedFiles.length > 0 && !isProcessing && (
@@ -681,6 +791,17 @@ export default function App() {
                 )}
               </div>
 
+              {/* Performance safeguard: option to hide results table during heavy runs */}
+              <label className="flex items-center gap-2 text-[11px] font-medium text-slate-600 dark:text-slate-400 cursor-pointer w-fit">
+                <input
+                  type="checkbox"
+                  checked={hideResultsDuringRun}
+                  onChange={(e) => setHideResultsDuringRun(e.target.checked)}
+                  className="w-3.5 h-3.5 rounded border-slate-300 dark:border-slate-600 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                />
+                <span>Hide results table while extracting (recommended for large batches)</span>
+              </label>
+
               {/* Progress Bar & Status */}
               {(isProcessing || progressPercent > 0 || statusMessage) && (
                 <div className="space-y-2 pt-3 border-t border-slate-100 dark:border-slate-800">
@@ -690,7 +811,9 @@ export default function App() {
                   >
                     <div
                       id="progressBar"
-                      className="progress-bar h-full bg-blue-600 transition-all duration-200 ease-out rounded-full"
+                      className={`progress-bar h-full transition-all duration-200 ease-out rounded-full ${
+                        isExtractPaused ? 'bg-amber-500' : 'bg-blue-600'
+                      }`}
                       style={{ width: `${progressPercent}%` }}
                     />
                   </div>
@@ -702,7 +825,7 @@ export default function App() {
                     >
                       {statusMessage.includes('Completed') || statusMessage.includes('Done') ? (
                         <CheckCircle className="w-4 h-4 text-emerald-600 dark:text-emerald-400 inline" />
-                      ) : statusMessage.includes('cancelled') ? (
+                      ) : statusMessage.includes('cancelled') || statusMessage.includes('paused') ? (
                         <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 inline" />
                       ) : (
                         <Activity className="w-4 h-4 text-blue-600 dark:text-blue-400 animate-spin" />
@@ -721,6 +844,7 @@ export default function App() {
               onClear={handleClearExtractedData}
               processingTimeSec={processingTimeSec}
               defaultExpanded={false}
+              forceHidden={hideResultsDuringRun && isProcessing}
             />
           </section>
         </div>

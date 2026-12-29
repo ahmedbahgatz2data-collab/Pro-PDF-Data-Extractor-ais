@@ -76,7 +76,8 @@ export function findAllKeywordMatches(
   target: KeywordMatchTarget = 'smart',
   lineOffset: number = 1,
   lineCount: number = 1,
-  lineSeparator: KeywordLineSeparator = 'newline'
+  lineSeparator: KeywordLineSeparator = 'newline',
+  includeKeywordLine: boolean = false
 ): string[] {
   if (!keyword || !keyword.trim()) return [];
 
@@ -101,10 +102,15 @@ export function findAllKeywordMatches(
       rawLine.toLowerCase().includes(rawKw.toLowerCase());
 
     if (isMatched) {
+      const trimmedKwLine = rawLine.trim();
+
       if (target === 'next_line') {
         const startIdx = i + safeOffset;
         const endIdx = Math.min(lines.length, startIdx + safeCount);
         const collected: string[] = [];
+        if (includeKeywordLine && trimmedKwLine) {
+          collected.push(trimmedKwLine);
+        }
         for (let idx = startIdx; idx < endIdx; idx++) {
           const val = lines[idx]?.trim();
           if (val) {
@@ -119,18 +125,21 @@ export function findAllKeywordMatches(
 
       if (target === 'prev_line') {
         const endIdx = i - safeOffset;
+        const collected: string[] = [];
         if (endIdx >= 0) {
           const startIdx = Math.max(0, endIdx - safeCount + 1);
-          const collected: string[] = [];
           for (let idx = startIdx; idx <= endIdx; idx++) {
             const val = lines[idx]?.trim();
             if (val) {
               collected.push(val);
             }
           }
-          if (collected.length > 0) {
-            matches.push(collected.join(sep));
-          }
+        }
+        if (includeKeywordLine && trimmedKwLine) {
+          collected.push(trimmedKwLine);
+        }
+        if (collected.length > 0) {
+          matches.push(collected.join(sep));
         }
         continue;
       }
@@ -266,9 +275,8 @@ export async function extractFastLines(
         page.cleanup();
       }
 
-      if (p % 15 === 0) {
-        await new Promise((r) => setTimeout(r, 0));
-      }
+      // Yield to event loop after every page to keep UI, Pause, and Cancel responsive
+      await new Promise((r) => setTimeout(r, 0));
     }
 
     return { lines: allLines, links: Array.from(detectedLinksSet) };
@@ -335,38 +343,38 @@ export async function extractTablesFromPDF(
 
     for (let p = 1; p <= maxPages; p++) {
       const page = await pdf.getPage(p);
-      const textContent = await page.getTextContent();
+      try {
+        const textContent = await page.getTextContent();
 
-      interface RawItem {
-        str: string;
-        x: number;
-        y: number;
-        width: number;
-        height: number;
-      }
-
-      const rawItems: RawItem[] = [];
-      let isArabicPage = false;
-
-      for (const item of textContent.items as any[]) {
-        if (!item.str || !item.str.trim()) continue;
-        const str = item.str.trim();
-        const x = item.transform[4];
-        const y = item.transform[5];
-        const width = item.width || (str.length * 6);
-        const height = Math.abs(item.transform[0] || item.transform[3] || 10);
-
-        if (/[\u0600-\u06FF]/.test(str)) {
-          isArabicPage = true;
+        interface RawItem {
+          str: string;
+          x: number;
+          y: number;
+          width: number;
+          height: number;
         }
 
-        rawItems.push({ str, x, y, width, height });
-      }
+        const rawItems: RawItem[] = [];
+        let isArabicPage = false;
 
-      if (rawItems.length === 0) {
-        page.cleanup();
-        continue;
-      }
+        for (const item of textContent.items as any[]) {
+          if (!item.str || !item.str.trim()) continue;
+          const str = item.str.trim();
+          const x = item.transform[4];
+          const y = item.transform[5];
+          const width = item.width || (str.length * 6);
+          const height = Math.abs(item.transform[0] || item.transform[3] || 10);
+
+          if (/[\u0600-\u06FF]/.test(str)) {
+            isArabicPage = true;
+          }
+
+          rawItems.push({ str, x, y, width, height });
+        }
+
+        if (rawItems.length === 0) {
+          continue;
+        }
 
       // 1. Group items into Y-rows with a 4px band
       const yBands: { [band: number]: RawItem[] } = {};
@@ -394,7 +402,6 @@ export async function extractTablesFromPDF(
       });
 
       if (multiColLines.length === 0) {
-        page.cleanup();
         continue;
       }
 
@@ -442,7 +449,6 @@ export async function extractTablesFromPDF(
 
       const totalCols = columnSlots.length;
       if (totalCols === 0) {
-        page.cleanup();
         continue;
       }
 
@@ -571,11 +577,12 @@ export async function extractTablesFromPDF(
           extractedTableRows.push(record);
         }
       }
-
-      page.cleanup();
-      if (p % 10 === 0) {
-        await new Promise((r) => setTimeout(r, 0));
+      } finally {
+        page.cleanup();
       }
+
+      // Yield to event loop after every page to keep UI, Pause, and Cancel responsive
+      await new Promise((r) => setTimeout(r, 0));
     }
 
     return extractedTableRows;

@@ -17,6 +17,8 @@ interface ExtractionSettingsProps {
   onKeywordLineCountChange?: (count: number) => void;
   keywordLineSeparator?: KeywordLineSeparator;
   onKeywordLineSeparatorChange?: (sep: KeywordLineSeparator) => void;
+  includeKeywordLine?: boolean;
+  onIncludeKeywordLineChange?: (include: boolean) => void;
   scanMode: ScanMode;
   onScanModeChange: (mode: ScanMode) => void;
   disabled?: boolean;
@@ -37,6 +39,8 @@ export const ExtractionSettings: React.FC<ExtractionSettingsProps> = ({
   onKeywordLineCountChange,
   keywordLineSeparator = 'newline',
   onKeywordLineSeparatorChange,
+  includeKeywordLine = false,
+  onIncludeKeywordLineChange,
   scanMode,
   onScanModeChange,
   disabled = false,
@@ -153,12 +157,12 @@ export const ExtractionSettings: React.FC<ExtractionSettingsProps> = ({
               <span>
                 {keywordTarget === 'next_line'
                   ? keywordLineCount === 1
-                    ? `Extracts line +${keywordLineOffset} after each keyword match.`
-                    : `Extracts ${keywordLineCount} lines (+${keywordLineOffset} to +${endLineOffset}) after each keyword match.`
+                    ? `Extracts line +${keywordLineOffset} after each keyword match${includeKeywordLine ? ' (incl. keyword line)' : ''}.`
+                    : `Extracts ${keywordLineCount} lines (+${keywordLineOffset} to +${endLineOffset}) after each keyword match${includeKeywordLine ? ' (incl. keyword line)' : ''}.`
                   : keywordTarget === 'prev_line'
                   ? keywordLineCount === 1
-                    ? `Extracts line -${keywordLineOffset} before each keyword match.`
-                    : `Extracts ${keywordLineCount} lines (-${endLineOffset} to -${keywordLineOffset}) before each keyword match.`
+                    ? `Extracts line -${keywordLineOffset} before each keyword match${includeKeywordLine ? ' (incl. keyword line)' : ''}.`
+                    : `Extracts ${keywordLineCount} lines (-${endLineOffset} to -${keywordLineOffset}) before each keyword match${includeKeywordLine ? ' (incl. keyword line)' : ''}.`
                   : keywordTarget === 'same_line'
                   ? 'Extracts the entire line containing each keyword.'
                   : 'Extracts value after ":" / "=" or the next line for exact headings.'}
@@ -183,17 +187,19 @@ export const ExtractionSettings: React.FC<ExtractionSettingsProps> = ({
                 id: 'next_line' as KeywordMatchTarget,
                 label: 'Next Line(s)',
                 sub:
-                  keywordLineCount === 1
+                  (keywordLineCount === 1
                     ? `Below (+${keywordLineOffset})`
-                    : `${keywordLineCount} below (+${keywordLineOffset}..+${endLineOffset})`,
+                    : `${keywordLineCount} below (+${keywordLineOffset}..+${endLineOffset})`) +
+                  (includeKeywordLine ? ' + kw' : ''),
               },
               {
                 id: 'prev_line' as KeywordMatchTarget,
                 label: 'Prev Line(s)',
                 sub:
-                  keywordLineCount === 1
+                  (keywordLineCount === 1
                     ? `Above (-${keywordLineOffset})`
-                    : `${keywordLineCount} above (-${endLineOffset}..-${keywordLineOffset})`,
+                    : `${keywordLineCount} above (-${endLineOffset}..-${keywordLineOffset})`) +
+                  (includeKeywordLine ? ' + kw' : ''),
               },
             ].map((opt) => {
               const active = keywordTarget === opt.id;
@@ -294,9 +300,32 @@ export const ExtractionSettings: React.FC<ExtractionSettingsProps> = ({
                 </div>
               </div>
 
+              {/* Include keyword line option */}
+              <label
+                className={`flex items-center justify-between gap-2 pt-2 border-t border-slate-200/80 dark:border-slate-700/80 ${
+                  disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+                }`}
+              >
+                <div>
+                  <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                    Include keyword line
+                  </div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                    Also keep the line containing the keyword
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={includeKeywordLine}
+                  disabled={disabled}
+                  onChange={(e) => onIncludeKeywordLineChange?.(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-blue-600 focus:ring-blue-500 cursor-pointer disabled:cursor-not-allowed"
+                />
+              </label>
+
               {/* Separator when extracting more than 1 line */}
-              {keywordLineCount > 1 && (
-                <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/80 dark:border-slate-700/80">
+              {(keywordLineCount > 1 || includeKeywordLine) && (
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/80 dark:border-slate-700/80">
                   <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                     Join lines with:
                   </span>
@@ -327,11 +356,11 @@ export const ExtractionSettings: React.FC<ExtractionSettingsProps> = ({
               <div className="text-[10px] text-blue-700 dark:text-blue-300 font-medium">
                 {keywordTarget === 'prev_line'
                   ? keywordLineCount === 1
-                    ? `Range: extracts line -${keywordLineOffset} before each keyword match.`
-                    : `Range: extracts ${keywordLineCount} lines (-${endLineOffset} to -${keywordLineOffset}) before each keyword match.`
+                    ? `Range: extracts line -${keywordLineOffset} before each keyword match${includeKeywordLine ? ' + keyword line' : ''}.`
+                    : `Range: extracts ${keywordLineCount} lines (-${endLineOffset} to -${keywordLineOffset}) before each keyword match${includeKeywordLine ? ' + keyword line' : ''}.`
                   : keywordLineCount === 1
-                  ? `Range: extracts line +${keywordLineOffset} after each keyword match.`
-                  : `Range: extracts ${keywordLineCount} lines (+${keywordLineOffset} to +${endLineOffset}) after each keyword match.`}
+                  ? `Range: extracts ${includeKeywordLine ? 'keyword line + ' : ''}line +${keywordLineOffset} after each keyword match.`
+                  : `Range: extracts ${includeKeywordLine ? 'keyword line + ' : ''}${keywordLineCount} lines (+${keywordLineOffset} to +${endLineOffset}) after each keyword match.`}
               </div>
             </div>
           )}

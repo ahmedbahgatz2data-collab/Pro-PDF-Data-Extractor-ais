@@ -19,6 +19,7 @@ interface ResultsTableProps {
   onClear?: () => void;
   processingTimeSec?: string;
   defaultExpanded?: boolean;
+  forceHidden?: boolean;
 }
 
 export const ResultsTable: React.FC<ResultsTableProps> = ({
@@ -27,6 +28,7 @@ export const ResultsTable: React.FC<ResultsTableProps> = ({
   onClear,
   processingTimeSec,
   defaultExpanded = true,
+  forceHidden = false,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [isExpanded, setIsExpanded] = useState(defaultExpanded);
@@ -55,7 +57,7 @@ export const ResultsTable: React.FC<ResultsTableProps> = ({
     }
   }, [currentPage, totalPages]);
 
-  if (!data || data.length === 0) return null;
+  if (!data || data.length === 0 || forceHidden) return null;
 
   const startIndex = (currentPage - 1) * pageSize;
   const paginatedRows = filteredData.slice(startIndex, startIndex + pageSize);

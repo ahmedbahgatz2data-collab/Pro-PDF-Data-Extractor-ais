@@ -51,6 +51,12 @@ export const DropZone: React.FC<DropZoneProps> = ({
   const [urlInput, setUrlInput] = useState('');
   const [isFetchingUrl, setIsFetchingUrl] = useState(false);
   const [urlStatus, setUrlStatus] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [downloadMode, setDownloadMode] = useState<'auto' | 'server' | 'browser'>('auto');
+  const [downloadConcurrency, setDownloadConcurrency] = useState<number>(6);
+
+  // Exact URL deduplication (in-flight) & per-host circuit breaker (hosts that timed out on server)
+  const inFlightUrlsRef = useRef<Set<string>>(new Set());
+  const timedOutHostsRef = useRef<Set<string>>(new Set());
 
   // Pause / Resume / Cancel states & refs
   const isPausedRef = useRef(false);
@@ -188,14 +194,90 @@ export const DropZone: React.FC<DropZoneProps> = ({
     }
   };
 
+  const sanitizeFileName = (raw: string, fallbackIdx: number): string => {
+    const cleaned = raw
+      .replace(/[\r\n\0]/g, '')
+      .replace(/[/\\:*?"<>|]/g, '_')
+      .trim();
+    if (!cleaned) return `document_${Date.now()}_${fallbackIdx + 1}.pdf`;
+    return cleaned.toLowerCase().endsWith('.pdf') ? cleaned : `${cleaned}.pdf`;
+  };
+
+  const extractFilenameFromResponse = (
+    response: Response,
+    fallbackUrl: string,
+    idx: number
+  ): string => {
+    // 1. Server header X-PDF-Filename (already decoded via RFC 5987 on server)
+    const headerName = response.headers.get('X-PDF-Filename');
+    if (headerName) {
+      try {
+        return sanitizeFileName(decodeURIComponent(headerName), idx);
+      } catch {
+        return sanitizeFileName(headerName, idx);
+      }
+    }
+
+    // 2. Content-Disposition with RFC 5987 filename*=UTF-8''... support
+    const cd = response.headers.get('content-disposition');
+    if (cd) {
+      const rfc5987 = cd.match(/filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)/i);
+      if (rfc5987?.[1]) {
+        try {
+          return sanitizeFileName(decodeURIComponent(rfc5987[1].trim().replace(/^"|"$/g, '')), idx);
+        } catch {
+          // fall through
+        }
+      }
+      const std = cd.match(/filename\s*=\s*(?:"([^"]+)"|([^;\r\n]+))/i);
+      const rawName = (std?.[1] || std?.[2] || '').trim();
+      if (rawName) {
+        return sanitizeFileName(rawName, idx);
+      }
+    }
+
+    // 3. Fallback to URL path segment
+    try {
+      const parsed = new URL(fallbackUrl);
+      const segment = parsed.pathname.split('/').filter(Boolean).pop() || '';
+      if (segment) {
+        return sanitizeFileName(decodeURIComponent(segment), idx);
+      }
+    } catch {
+      // ignore
+    }
+
+    return `document_${Date.now()}_${idx + 1}.pdf`;
+  };
+
+  const verifyBlobIsPdf = async (blob: Blob, contentType: string): Promise<boolean> => {
+    if (!blob || blob.size === 0) return false;
+    const headBuf = await blob.slice(0, 1024).arrayBuffer();
+    const headBytes = new Uint8Array(headBuf);
+    const headText = new TextDecoder('latin1').decode(headBytes);
+    const hasMagic = headText.includes('%PDF-');
+    if (hasMagic) return true;
+
+    const ctLower = contentType.toLowerCase();
+    const trimmed = headText.trimStart().toLowerCase();
+    const looksLikeHtml =
+      trimmed.startsWith('<!doctype html') ||
+      trimmed.startsWith('<html') ||
+      trimmed.startsWith('<head') ||
+      trimmed.startsWith('<body') ||
+      ctLower.includes('text/html');
+    return !looksLikeHtml && ctLower.includes('application/pdf');
+  };
+
   const handleFetchUrls = async (autoExtract = false) => {
     setUrlStatus(null);
-    const rawUrls = urlInput
+    // Parse lines/commas and trim ONLY (preserve URL casing, paths, and query params exactly)
+    const candidateUrls = urlInput
       .split(/[\n,]+/)
       .map((u) => u.trim())
       .filter((u) => u.startsWith('http://') || u.startsWith('https://'));
 
-    if (rawUrls.length === 0) {
+    if (candidateUrls.length === 0) {
       setUrlStatus({
         type: 'error',
         message: 'Please enter at least one valid URL starting with http:// or https://',
@@ -203,17 +285,52 @@ export const DropZone: React.FC<DropZoneProps> = ({
       return;
     }
 
+    // Exact pre-download deduplication: within batch + already queued/completed + currently downloading
+    const existingUrls = new Set<string>(
+      files.map((f) => (f.sourceUrl || '').trim()).filter(Boolean)
+    );
+    const seenInBatch = new Set<string>();
+    const rawUrls: string[] = [];
+    let skippedDuplicates = 0;
+
+    for (const url of candidateUrls) {
+      if (
+        seenInBatch.has(url) ||
+        existingUrls.has(url) ||
+        inFlightUrlsRef.current.has(url)
+      ) {
+        skippedDuplicates++;
+        continue;
+      }
+      seenInBatch.add(url);
+      rawUrls.push(url);
+    }
+
+    if (rawUrls.length === 0) {
+      setUrlStatus({
+        type: 'success',
+        message: `All ${skippedDuplicates} URL(s) were skipped because they are duplicates or already queued.`,
+      });
+      return;
+    }
+
+    // Reserve all URLs as in-flight before spawning workers
+    for (const url of rawUrls) {
+      inFlightUrlsRef.current.add(url);
+    }
+
     isPausedRef.current = false;
     isCancelledRef.current = false;
     setIsPaused(false);
     setIsFetchingUrl(true);
 
-    const urlConcurrency = Math.min(6, rawUrls.length);
+    const safeConcurrency = Math.max(1, Math.min(200, Math.floor(downloadConcurrency || 6)));
+    const urlConcurrency = Math.min(safeConcurrency, rawUrls.length);
     const baseOrder = Date.now();
 
     setLoadProgress({
       active: true,
-      title: `Downloading ${rawUrls.length} PDF(s) in parallel (${urlConcurrency}x threads)...`,
+      title: `Downloading ${rawUrls.length} PDF(s) (${urlConcurrency}x workers, ${downloadMode} mode)${skippedDuplicates > 0 ? ` • ${skippedDuplicates} duplicate(s) skipped` : ''}...`,
       current: 0,
       total: rawUrls.length,
       percent: 0,
@@ -223,6 +340,8 @@ export const DropZone: React.FC<DropZoneProps> = ({
     const errorsSlots: (string | null)[] = new Array(rawUrls.length).fill(null);
     let nextUrlIndex = 0;
     let completedCount = 0;
+    const nonRetryableCodes = new Set(['INVALID_URL', 'NOT_A_PDF', 'EMPTY_BODY']);
+    const definitiveStatuses = new Set([401, 404, 410]);
 
     async function fetchWorker() {
       while (true) {
@@ -234,46 +353,82 @@ export const DropZone: React.FC<DropZoneProps> = ({
         const url = rawUrls[idx];
         const controller = new AbortController();
         activeAbortControllersRef.current.add(controller);
+        let host = '';
+        try {
+          host = new URL(url).host.toLowerCase();
+        } catch {
+          // ignore
+        }
 
         try {
-          let response = await fetch(`/api/proxy-pdf?url=${encodeURIComponent(url)}`, {
-            signal: controller.signal,
-          });
-          let proxyErrorMsg = '';
+          let response: Response | null = null;
+          let serverErrorMsg = '';
+          let skipServerDueToCircuit = downloadMode === 'browser';
 
-          if (!response.ok) {
-            try {
-              const errJson = await response.json();
-              if (errJson?.error) proxyErrorMsg = errJson.error;
-            } catch {
-              proxyErrorMsg = `HTTP ${response.status}: ${response.statusText}`;
+          if (downloadMode === 'auto' && host && timedOutHostsRef.current.has(host)) {
+            skipServerDueToCircuit = true;
+          }
+
+          // Try server proxy (in 'server' or 'auto' mode when host is not tripped)
+          if (!skipServerDueToCircuit) {
+            const serverRes = await fetch(`/api/fetch-pdf?url=${encodeURIComponent(url)}`, {
+              signal: controller.signal,
+            });
+
+            if (serverRes.ok) {
+              response = serverRes;
+            } else {
+              let errorCode = 'HTTP_ERROR';
+              let httpStatus = serverRes.status;
+              try {
+                const errJson = await serverRes.json();
+                if (errJson?.error) serverErrorMsg = errJson.error;
+                if (errJson?.code) errorCode = errJson.code;
+                if (errJson?.httpStatus) httpStatus = errJson.httpStatus;
+              } catch {
+                serverErrorMsg = `HTTP ${serverRes.status}: ${serverRes.statusText}`;
+              }
+
+              // Per-host circuit breaker: remember hosts timing out on the server
+              if (errorCode === 'NETWORK_TIMEOUT' && host) {
+                timedOutHostsRef.current.add(host);
+              }
+
+              // Fast-fail in server-only mode or on definitive/invalid errors
+              if (
+                downloadMode === 'server' ||
+                nonRetryableCodes.has(errorCode) ||
+                definitiveStatuses.has(httpStatus)
+              ) {
+                throw new Error(`[${errorCode}] ${serverErrorMsg || `HTTP ${serverRes.status}`}`);
+              }
             }
+          }
 
-            // Fallback to direct browser fetch (useful for local/intranet URLs)
+          // Direct browser CORS fetch (in 'browser' mode, circuit-breaker bypass, or 'auto' fallback)
+          if (!response) {
             try {
               const directResponse = await fetch(url, { signal: controller.signal });
-              if (directResponse.ok) {
-                response = directResponse;
-              } else {
-                throw new Error(proxyErrorMsg || `HTTP ${directResponse.status}: ${directResponse.statusText}`);
+              if (!directResponse.ok) {
+                throw new Error(serverErrorMsg || `HTTP ${directResponse.status}: ${directResponse.statusText}`);
               }
+              response = directResponse;
             } catch (directErr: any) {
               if (directErr?.name === 'AbortError') throw directErr;
-              throw new Error(proxyErrorMsg || directErr?.message || 'CORS or Network Error');
+              throw new Error(serverErrorMsg || directErr?.message || 'CORS or Network Error');
             }
           }
 
           const blob = await response.blob();
           if (isCancelledRef.current) break;
 
-          let fileName = url.substring(url.lastIndexOf('/') + 1).split('?')[0];
-          if (!fileName || !fileName.toLowerCase().endsWith('.pdf')) {
-            fileName = `${fileName || 'document'}_${Date.now()}_${idx + 1}.pdf`;
-          }
-          if (!fileName.toLowerCase().endsWith('.pdf')) {
-            fileName += '.pdf';
+          const contentType = response.headers.get('content-type') || '';
+          const validPdf = await verifyBlobIsPdf(blob, contentType);
+          if (!validPdf) {
+            throw new Error(blob.size === 0 ? '[EMPTY_BODY] Empty response' : '[NOT_A_PDF] Response is not a valid PDF');
           }
 
+          const fileName = extractFilenameFromResponse(response, url, idx);
           const tempFile = new File([blob], fileName, { type: 'application/pdf' });
           (tempFile as any).sourceUrl = url;
 
@@ -284,10 +439,11 @@ export const DropZone: React.FC<DropZoneProps> = ({
           onFilesAdded([meta]);
         } catch (err: any) {
           if (err?.name !== 'AbortError' && !isCancelledRef.current) {
-            console.error('Failed to fetch PDF from URL:', url, err);
-            errorsSlots[idx] = `${url.slice(0, 35)}... (${err?.message || 'CORS or Network Error'})`;
+            console.warn('Failed to fetch PDF from URL:', url, err?.message || err);
+            errorsSlots[idx] = `${url.slice(0, 38)}... (${err?.message || 'CORS or Network Error'})`;
           }
         } finally {
+          inFlightUrlsRef.current.delete(url);
           activeAbortControllersRef.current.delete(controller);
           if (!isCancelledRef.current) {
             completedCount++;
@@ -306,8 +462,14 @@ export const DropZone: React.FC<DropZoneProps> = ({
 
     await Promise.all(Array.from({ length: urlConcurrency }, () => fetchWorker()));
 
+    // Clean up any URLs left marked in-flight if cancelled early
+    for (const url of rawUrls) {
+      inFlightUrlsRef.current.delete(url);
+    }
+
     const fetchedMetas = fetchedMetaSlots.filter((m): m is QueuedFileMeta => m !== null);
     const errors = errorsSlots.filter((e): e is string => e !== null);
+    const dedupNote = skippedDuplicates > 0 ? ` (${skippedDuplicates} duplicate(s) skipped)` : '';
 
     setIsFetchingUrl(false);
     setTimeout(() => {
@@ -323,19 +485,19 @@ export const DropZone: React.FC<DropZoneProps> = ({
         setUrlStatus({
           type: 'success',
           message: autoExtract
-            ? `Loaded ${fetchedMetas.length} PDF(s) and started extraction!`
-            : `Successfully loaded ${fetchedMetas.length} PDF(s) to queue!`,
+            ? `Loaded ${fetchedMetas.length} PDF(s)${dedupNote} and started extraction!`
+            : `Successfully loaded ${fetchedMetas.length} PDF(s)${dedupNote} to queue!`,
         });
       } else {
         setUrlStatus({
           type: 'error',
-          message: `Loaded ${fetchedMetas.length} PDF(s). Failed: ${errors.join(', ')}`,
+          message: `Loaded ${fetchedMetas.length} PDF(s)${dedupNote}. Failed: ${errors.join(', ')}`,
         });
       }
     } else if (!isCancelledRef.current) {
       setUrlStatus({
         type: 'error',
-        message: `Failed to fetch PDF(s). Note: The target URL must allow direct access (CORS). Details: ${errors.join(', ')}`,
+        message: `Failed to fetch PDF(s)${dedupNote}. Details: ${errors.join(', ')}`,
       });
     } else {
       setUrlStatus({
@@ -512,6 +674,53 @@ export const DropZone: React.FC<DropZoneProps> = ({
             rows={3}
             className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all shadow-2xs"
           />
+
+          {/* Hybrid download mode & configurable concurrency */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">Mode:</span>
+              <div className="flex items-center gap-1 p-0.5 bg-slate-200/80 dark:bg-slate-800 rounded-lg">
+                {(
+                  [
+                    { id: 'auto', label: 'Auto' },
+                    { id: 'server', label: 'Server' },
+                    { id: 'browser', label: 'Browser' },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    disabled={disabled || isFetchingUrl}
+                    onClick={() => setDownloadMode(m.id)}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                      downloadMode === m.id
+                        ? 'bg-white dark:bg-slate-700 text-blue-700 dark:text-blue-300 shadow-2xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2 text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+              <span>Concurrency (1–200):</span>
+              <input
+                type="number"
+                min={1}
+                max={200}
+                value={downloadConcurrency}
+                disabled={disabled || isFetchingUrl}
+                onChange={(e) => {
+                  const val = parseInt(e.target.value, 10);
+                  setDownloadConcurrency(isNaN(val) ? 6 : Math.max(1, Math.min(200, val)));
+                }}
+                aria-label="Download concurrency limit"
+                className="w-16 px-2 py-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-xs text-center font-mono font-bold text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+              />
+            </label>
+          </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
             <div className="flex flex-wrap items-center gap-2">
