@@ -1,11 +1,16 @@
 const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
 const { spawn } = require('child_process');
+const http = require('http');
+const net = require('net');
 const path = require('path');
+
+const PREFERRED_PORT = 43123;
 
 let mainWindow = null;
 let serverProcess = null;
 let serverOrigin = '';
 let autoUpdater = null;
+let isManualUpdateCheck = false;
 
 function sendUpdateStatus(payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -22,6 +27,56 @@ function isSafeExternalUrl(rawUrl) {
   }
 }
 
+function formatFriendlyUpdateError(err) {
+  const raw = String(err && err.message ? err.message : err || '');
+  if (raw.includes('Cannot find latest.yml') || raw.includes('HttpError: 404') || raw.includes('404')) {
+    return 'No public update manifest (latest.yml) found yet. Make sure the GitHub repo is Public and the latest Release includes latest.yml.';
+  }
+  if (raw.includes('ENOTFOUND') || raw.includes('ERR_INTERNET_DISCONNECTED') || raw.includes('timeout')) {
+    return 'Could not reach GitHub Releases (network unavailable or timed out).';
+  }
+  // Keep only the first concise line — never dump full stack traces to the UI
+  const firstLine = raw.split(/\r?\n/)[0].trim();
+  return firstLine.slice(0, 180) || 'Update check failed.';
+}
+
+function isPortAvailable(port) {
+  return new Promise((resolve) => {
+    const tester = net.createServer();
+    tester.once('error', () => resolve(false));
+    tester.once('listening', () => {
+      tester.close(() => resolve(true));
+    });
+    tester.listen(port, '127.0.0.1');
+  });
+}
+
+function waitForHealthCheck(port, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    const attempt = () => {
+      if (Date.now() > deadline) {
+        return reject(new Error('Local backend server health check timed out.'));
+      }
+      const req = http.get(`http://127.0.0.1:${port}/api/health`, (res) => {
+        res.resume();
+        if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+          resolve(port);
+        } else {
+          setTimeout(attempt, 150);
+        }
+      });
+      req.on('error', () => {
+        setTimeout(attempt, 150);
+      });
+      req.setTimeout(1500, () => {
+        req.destroy();
+      });
+    };
+    attempt();
+  });
+}
+
 function stopLocalServer() {
   if (serverProcess && !serverProcess.killed) {
     try {
@@ -33,12 +88,14 @@ function stopLocalServer() {
   }
 }
 
-function startLocalServer() {
-  return new Promise((resolve, reject) => {
-    const appPath = app.getAppPath();
-    const serverEntry = path.join(appPath, 'dist', 'server.cjs');
-    const distDir = path.join(appPath, 'dist');
+async function startLocalServer() {
+  const appPath = app.getAppPath();
+  const serverEntry = path.join(appPath, 'dist', 'server.cjs');
+  const distDir = path.join(appPath, 'dist');
+  const preferredFree = await isPortAvailable(PREFERRED_PORT);
+  const targetPort = preferredFree ? PREFERRED_PORT : 0;
 
+  const boundPort = await new Promise((resolve, reject) => {
     let settled = false;
     const child = spawn(process.execPath, [serverEntry], {
       env: {
@@ -47,7 +104,8 @@ function startLocalServer() {
         ELECTRON_MODE: '1',
         NODE_ENV: 'production',
         HOST: '127.0.0.1',
-        PORT: '0',
+        PORT: String(targetPort),
+        APP_DIST_PATH: distDir,
         STATIC_DIST_DIR: distDir,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -100,6 +158,9 @@ function startLocalServer() {
       }
     });
   });
+
+  await waitForHealthCheck(boundPort);
+  return boundPort;
 }
 
 function setupAutoUpdater() {
@@ -129,6 +190,7 @@ function setupAutoUpdater() {
   });
 
   autoUpdater.on('update-not-available', (info) => {
+    isManualUpdateCheck = false;
     sendUpdateStatus({
       status: 'not-available',
       version: info && info.version ? info.version : app.getVersion(),
@@ -143,6 +205,7 @@ function setupAutoUpdater() {
   });
 
   autoUpdater.on('update-downloaded', (info) => {
+    isManualUpdateCheck = false;
     sendUpdateStatus({
       status: 'downloaded',
       version: info && info.version ? info.version : '',
@@ -150,14 +213,25 @@ function setupAutoUpdater() {
   });
 
   autoUpdater.on('error', (err) => {
+    const rawMsg = String(err && err.message ? err.message : err || '');
+    const isExpected404 = rawMsg.includes('Cannot find latest.yml') || rawMsg.includes('HttpError: 404');
+    console.warn('[AutoUpdater]', rawMsg.split(/\r?\n/)[0]);
+
+    // On silent startup check, don't flash a scary banner if repo is private or no release has latest.yml yet
+    if (!isManualUpdateCheck && isExpected404) {
+      return;
+    }
+
+    isManualUpdateCheck = false;
     sendUpdateStatus({
       status: 'error',
-      message: err && err.message ? err.message : 'Update check failed.',
+      message: formatFriendlyUpdateError(err),
     });
   });
 
   // Silent startup check after UI loads
   setTimeout(() => {
+    isManualUpdateCheck = false;
     autoUpdater.checkForUpdates().catch(() => {});
   }, 4000);
 }
@@ -218,10 +292,12 @@ ipcMain.handle('desktop:check-for-updates', async () => {
     return { status: 'dev-mode', version: app.getVersion() };
   }
   try {
+    isManualUpdateCheck = true;
     const result = await autoUpdater.checkForUpdates();
     return { status: 'ok', version: result?.updateInfo?.version || app.getVersion() };
   } catch (err) {
-    return { status: 'error', message: err && err.message ? err.message : 'Failed to check updates.' };
+    isManualUpdateCheck = false;
+    return { status: 'error', message: formatFriendlyUpdateError(err) };
   }
 });
 
@@ -231,7 +307,7 @@ ipcMain.handle('desktop:download-update', async () => {
     await autoUpdater.downloadUpdate();
     return { status: 'ok' };
   } catch (err) {
-    return { status: 'error', message: err && err.message ? err.message : 'Download failed.' };
+    return { status: 'error', message: formatFriendlyUpdateError(err) };
   }
 });
 

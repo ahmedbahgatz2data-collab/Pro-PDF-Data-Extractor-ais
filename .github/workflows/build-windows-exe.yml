@@ -1,0 +1,77 @@
+name: Build & Release Windows Desktop App
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+    paths-ignore:
+      - "*.md"
+      - ".gitignore"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Compute release version and patch electron-builder.json
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            NEW_VER="${GITHUB_REF_NAME#v}"
+          else
+            NEW_VER="2.5.${{ github.run_number }}"
+          fi
+          echo "Patched release version: ${NEW_VER}"
+          node -e "
+            const fs = require('fs');
+            const cfg = JSON.parse(fs.readFileSync('electron-builder.json', 'utf8'));
+            cfg.extraMetadata = cfg.extraMetadata || {};
+            cfg.extraMetadata.version = '${NEW_VER}';
+            fs.writeFileSync('electron-builder.json', JSON.stringify(cfg, null, 2) + '\n');
+          "
+          echo "RELEASE_VERSION=${NEW_VER}" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build web frontend and local proxy server
+        run: npm run build
+
+      - name: Ensure electron and electron-builder are installed (no-save)
+        run: npm install --no-save --no-audit --no-fund electron electron-builder
+
+      - name: Build Windows NSIS Setup.exe + portable ZIP and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx electron-builder --win --x64 --config electron-builder.json --publish always
+
+      - name: Upload installer and portable ZIP artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pro-PDF-Data-Extractor-Windows-${{ env.RELEASE_VERSION }}
+          path: |
+            release/*.exe
+            release/*.zip
+            release/*.blockmap
+            release/latest.yml
+          if-no-files-found: warn

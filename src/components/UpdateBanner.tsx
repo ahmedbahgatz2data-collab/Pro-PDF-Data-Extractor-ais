@@ -72,7 +72,9 @@ export const UpdateBanner: React.FC = () => {
         {update.status === 'error' && (
           <>
             <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-            <span>Update check failed: {update.message || 'Please try again later.'}</span>
+            <span className="max-w-3xl break-words">
+              Update check failed: {(update.message || 'Please try again later.').split('\n')[0].slice(0, 200)}
+            </span>
           </>
         )}
       </div>

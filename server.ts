@@ -808,7 +808,9 @@ async function fetchRemotePdfSmart(targetUrl: string): Promise<RemoteFetchResult
 }
 
 async function handlePdfProxy(req: express.Request, res: express.Response) {
-  const rawUrl = typeof req.query.url === "string" ? req.query.url.trim() : "";
+  const bodyUrl = req.body && typeof req.body.url === "string" ? req.body.url : "";
+  const queryUrl = typeof req.query.url === "string" ? req.query.url : "";
+  const rawUrl = (bodyUrl || queryUrl).trim();
   if (!rawUrl) {
     return res.status(400).json({
       error: "Missing url parameter.",
@@ -865,9 +867,10 @@ async function startServer() {
 
   app.use(express.json());
 
-  // Smart PDF proxy endpoints (both /api/proxy-pdf and /api/fetch-pdf share the same handler)
+  // Smart PDF proxy endpoints (GET + POST share the same handler)
   app.get("/api/proxy-pdf", handlePdfProxy);
   app.get("/api/fetch-pdf", handlePdfProxy);
+  app.post("/api/fetch-pdf", handlePdfProxy);
 
   // Health check
   app.get("/api/health", (req, res) => {
@@ -883,7 +886,10 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = process.env.STATIC_DIST_DIR || path.join(process.cwd(), "dist");
+    const distPath =
+      process.env.APP_DIST_PATH ||
+      process.env.STATIC_DIST_DIR ||
+      path.join(process.cwd(), "dist");
     app.use(express.static(distPath));
     app.get("*", (req, res) => {
       res.sendFile(path.join(distPath, "index.html"));
