@@ -19,6 +19,7 @@ import {
   Pause,
   Play,
   XCircle,
+  ShieldCheck,
 } from 'lucide-react';
 
 interface DropZoneProps {
@@ -52,6 +53,7 @@ export const DropZone: React.FC<DropZoneProps> = ({
   const [isFetchingUrl, setIsFetchingUrl] = useState(false);
   const [urlStatus, setUrlStatus] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [downloadMode, setDownloadMode] = useState<'auto' | 'server' | 'browser'>('auto');
+  const [stealthMode, setStealthMode] = useState<boolean>(true);
   const [downloadConcurrency, setDownloadConcurrency] = useState<number>(6);
 
   // Exact URL deduplication (in-flight) & per-host circuit breaker (hosts that timed out on server)
@@ -371,7 +373,10 @@ export const DropZone: React.FC<DropZoneProps> = ({
 
           // Try server proxy (in 'server' or 'auto' mode when host is not tripped)
           if (!skipServerDueToCircuit) {
-            const serverRes = await fetch(`/api/fetch-pdf?url=${encodeURIComponent(url)}`, {
+            const serverRes = await fetch('/api/fetch-pdf', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ url, stealth: stealthMode }),
               signal: controller.signal,
             });
 
@@ -675,9 +680,9 @@ export const DropZone: React.FC<DropZoneProps> = ({
             className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all shadow-2xs"
           />
 
-          {/* Hybrid download mode & configurable concurrency */}
+          {/* Hybrid download mode, Stealth Mode & configurable concurrency */}
           <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">Mode:</span>
               <div className="flex items-center gap-1 p-0.5 bg-slate-200/80 dark:bg-slate-800 rounded-lg">
                 {(
@@ -702,6 +707,23 @@ export const DropZone: React.FC<DropZoneProps> = ({
                   </button>
                 ))}
               </div>
+
+              {downloadMode !== 'browser' && (
+                <button
+                  type="button"
+                  disabled={disabled || isFetchingUrl}
+                  onClick={() => setStealthMode((v) => !v)}
+                  title="Uses got-scraping desktop Chrome/Edge headers with HTTP/2 → HTTP/1.1 auto-downgrade"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-all cursor-pointer disabled:opacity-50 ${
+                    stealthMode
+                      ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>Stealth {stealthMode ? 'ON' : 'OFF'}</span>
+                </button>
+              )}
             </div>
 
             <label className="flex items-center gap-2 text-[11px] font-semibold text-slate-600 dark:text-slate-400">

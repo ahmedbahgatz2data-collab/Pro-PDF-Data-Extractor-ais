@@ -726,7 +726,10 @@ function classifyHttpStatus(statusCode: number, statusMessage: string): ProxyFet
   );
 }
 
-async function fetchRemotePdfSmart(targetUrl: string): Promise<RemoteFetchResult> {
+async function fetchRemotePdfSmart(
+  targetUrl: string,
+  useStealth: boolean = true
+): Promise<RemoteFetchResult> {
   // Validate initial URL and IP before attempting any outbound request
   await validateRemoteUrl(targetUrl);
 
@@ -734,28 +737,10 @@ async function fetchRemotePdfSmart(targetUrl: string): Promise<RemoteFetchResult
   let lastError: any = null;
   let sawTlsError = false;
 
-  // Step 1: Stealth got-scraping with HTTP/2
-  try {
-    const res = await fetchWithGotScraping(targetUrl, true, true);
-    if (res.statusCode >= 200 && res.statusCode < 300) return res;
-    if (DEFINITIVE_HTTP_STATUSES.has(res.statusCode)) {
-      throw classifyHttpStatus(res.statusCode, res.statusMessage);
-    }
-    lastResult = res;
-    if (!shouldDowngradeOrFallback(res.statusCode)) {
-      throw classifyHttpStatus(res.statusCode, res.statusMessage);
-    }
-  } catch (err: any) {
-    if (err instanceof ProxyFetchError) throw err;
-    if (isHardNetworkError(err)) throwForNetworkError(err, "Failed to reach remote server");
-    if (isTlsError(err)) sawTlsError = true;
-    lastError = err;
-  }
-
-  // Step 2: Downgrade to got-scraping with HTTP/1.1
-  if (!sawTlsError) {
+  if (useStealth) {
+    // Step 1: Stealth got-scraping with HTTP/2
     try {
-      const res = await fetchWithGotScraping(targetUrl, false, true);
+      const res = await fetchWithGotScraping(targetUrl, true, true);
       if (res.statusCode >= 200 && res.statusCode < 300) return res;
       if (DEFINITIVE_HTTP_STATUSES.has(res.statusCode)) {
         throw classifyHttpStatus(res.statusCode, res.statusMessage);
@@ -769,6 +754,26 @@ async function fetchRemotePdfSmart(targetUrl: string): Promise<RemoteFetchResult
       if (isHardNetworkError(err)) throwForNetworkError(err, "Failed to reach remote server");
       if (isTlsError(err)) sawTlsError = true;
       lastError = err;
+    }
+
+    // Step 2: Downgrade to got-scraping with HTTP/1.1
+    if (!sawTlsError) {
+      try {
+        const res = await fetchWithGotScraping(targetUrl, false, true);
+        if (res.statusCode >= 200 && res.statusCode < 300) return res;
+        if (DEFINITIVE_HTTP_STATUSES.has(res.statusCode)) {
+          throw classifyHttpStatus(res.statusCode, res.statusMessage);
+        }
+        lastResult = res;
+        if (!shouldDowngradeOrFallback(res.statusCode)) {
+          throw classifyHttpStatus(res.statusCode, res.statusMessage);
+        }
+      } catch (err: any) {
+        if (err instanceof ProxyFetchError) throw err;
+        if (isHardNetworkError(err)) throwForNetworkError(err, "Failed to reach remote server");
+        if (isTlsError(err)) sawTlsError = true;
+        lastError = err;
+      }
     }
   }
 
@@ -818,8 +823,16 @@ async function handlePdfProxy(req: express.Request, res: express.Response) {
     });
   }
 
+  const bodyStealth =
+    req.body && typeof req.body.stealth === "boolean" ? req.body.stealth : undefined;
+  const queryStealth =
+    typeof req.query.stealth === "string"
+      ? req.query.stealth !== "false" && req.query.stealth !== "0"
+      : undefined;
+  const useStealth = bodyStealth ?? queryStealth ?? true;
+
   try {
-    const result = await fetchRemotePdfSmart(rawUrl);
+    const result = await fetchRemotePdfSmart(rawUrl, useStealth);
 
     if (result.statusCode < 200 || result.statusCode >= 300) {
       throw classifyHttpStatus(result.statusCode, result.statusMessage);

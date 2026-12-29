@@ -82,10 +82,21 @@ export default function App() {
   const [extractedData, setExtractedData] = useState<ExtractedRow[]>([]);
   const [hasReport, setHasReport] = useState<boolean>(false);
   const [isUserGuideOpen, setIsUserGuideOpen] = useState<boolean>(false);
+  const [desktopVersion, setDesktopVersion] = useState<string>('');
+  const [isCheckingUpdates, setIsCheckingUpdates] = useState<boolean>(false);
 
   const isAbortedRef = useRef<boolean>(false);
   const isExtractPausedRef = useRef<boolean>(false);
   const savePrefsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    const api = typeof window !== 'undefined' ? window.desktopAPI : undefined;
+    if (api?.isDesktop) {
+      api.getAppVersion?.().then((v) => {
+        if (v) setDesktopVersion(v);
+      }).catch(() => {});
+    }
+  }, []);
 
   // Sync Theme with DOM & LocalStorage
   useEffect(() => {
@@ -554,7 +565,10 @@ export default function App() {
             </div>
             <div>
               <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100 tracking-tight flex items-center gap-2">
-                Pro PDF Data Extractor <span className="text-blue-600 dark:text-blue-400 text-xs font-extrabold px-1.5 py-0.5 bg-blue-50 dark:bg-blue-950/80 rounded-md border border-blue-200 dark:border-blue-800">v2.4</span>
+                Pro PDF Data Extractor{' '}
+                <span className="text-blue-600 dark:text-blue-400 text-xs font-extrabold px-1.5 py-0.5 bg-blue-50 dark:bg-blue-950/80 rounded-md border border-blue-200 dark:border-blue-800">
+                  v{desktopVersion || '2.5'}
+                </span>
               </h1>
               <p className="developer-credit text-[11px] text-slate-500 dark:text-slate-400 font-semibold tracking-wider uppercase">
                 Developed by ENG Ahmed Bahgat
@@ -864,10 +878,18 @@ export default function App() {
             {typeof window !== 'undefined' && window.desktopAPI?.isDesktop && (
               <button
                 type="button"
-                onClick={() => window.desktopAPI?.checkForUpdates()}
-                className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold transition-colors cursor-pointer"
+                disabled={isCheckingUpdates}
+                onClick={async () => {
+                  setIsCheckingUpdates(true);
+                  try {
+                    await window.desktopAPI?.checkForUpdates();
+                  } finally {
+                    setIsCheckingUpdates(false);
+                  }
+                }}
+                className="px-2.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-slate-200 font-semibold transition-colors cursor-pointer inline-flex items-center gap-1"
               >
-                Check Updates
+                {isCheckingUpdates ? 'Checking...' : `Check Updates${desktopVersion ? ` (v${desktopVersion})` : ''}`}
               </button>
             )}
             <span className="text-slate-300 font-medium">

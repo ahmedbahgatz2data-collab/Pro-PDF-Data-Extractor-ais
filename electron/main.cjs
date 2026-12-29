@@ -179,21 +179,24 @@ function setupAutoUpdater() {
   autoUpdater.autoInstallOnAppQuit = true;
 
   autoUpdater.on('checking-for-update', () => {
-    sendUpdateStatus({ status: 'checking' });
+    sendUpdateStatus({ status: 'checking', manual: isManualUpdateCheck });
   });
 
   autoUpdater.on('update-available', (info) => {
     sendUpdateStatus({
       status: 'available',
       version: info && info.version ? info.version : '',
+      manual: isManualUpdateCheck,
     });
   });
 
   autoUpdater.on('update-not-available', (info) => {
+    const manual = isManualUpdateCheck;
     isManualUpdateCheck = false;
     sendUpdateStatus({
       status: 'not-available',
       version: info && info.version ? info.version : app.getVersion(),
+      manual,
     });
   });
 
@@ -222,10 +225,12 @@ function setupAutoUpdater() {
       return;
     }
 
+    const manual = isManualUpdateCheck;
     isManualUpdateCheck = false;
     sendUpdateStatus({
       status: 'error',
       message: formatFriendlyUpdateError(err),
+      manual,
     });
   });
 
@@ -289,15 +294,20 @@ ipcMain.handle('desktop:get-version', () => app.getVersion());
 
 ipcMain.handle('desktop:check-for-updates', async () => {
   if (!app.isPackaged || !autoUpdater) {
-    return { status: 'dev-mode', version: app.getVersion() };
+    const version = app.getVersion();
+    sendUpdateStatus({ status: 'dev-mode', version, manual: true });
+    return { status: 'dev-mode', version };
   }
   try {
     isManualUpdateCheck = true;
+    sendUpdateStatus({ status: 'checking', manual: true });
     const result = await autoUpdater.checkForUpdates();
     return { status: 'ok', version: result?.updateInfo?.version || app.getVersion() };
   } catch (err) {
+    const msg = formatFriendlyUpdateError(err);
     isManualUpdateCheck = false;
-    return { status: 'error', message: formatFriendlyUpdateError(err) };
+    sendUpdateStatus({ status: 'error', message: msg, manual: true });
+    return { status: 'error', message: msg };
   }
 });
 
