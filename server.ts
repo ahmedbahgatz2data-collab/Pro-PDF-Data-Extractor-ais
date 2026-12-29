@@ -19,6 +19,15 @@ const MAX_REDIRECTS = 10;
 const PDF_MAGIC_SCAN_BYTES = 1024;
 const PDF_MAGIC_BYTES = Buffer.from("%PDF-", "ascii");
 
+// Remember hosts whose TLS chain requires fallback so batch downloads skip wasted strict handshakes
+const tlsFallbackHosts = new Set<string>();
+const keepAliveHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 32 });
+const keepAliveHttpsInsecureAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 32,
+  rejectUnauthorized: false,
+});
+
 const HARD_NETWORK_ERROR_CODES = new Set([
   "ETIMEDOUT",
   "ERR_PROXY_TUNNEL",
@@ -605,6 +614,7 @@ function requestWithNodeSingle(
       {
         method: "GET",
         headers,
+        agent: isHttps ? (rejectUnauthorized ? undefined : keepAliveHttpsInsecureAgent) : keepAliveHttpAgent,
         ...(isHttps ? { rejectUnauthorized } : {}),
       },
       (res) => {
@@ -731,16 +741,17 @@ async function fetchRemotePdfSmart(
   useStealth: boolean = true
 ): Promise<RemoteFetchResult> {
   // Validate initial URL and IP before attempting any outbound request
-  await validateRemoteUrl(targetUrl);
+  const initialParsed = await validateRemoteUrl(targetUrl);
+  const initialHost = initialParsed.hostname.toLowerCase();
 
   let lastResult: RemoteFetchResult | null = null;
   let lastError: any = null;
-  let sawTlsError = false;
+  let sawTlsError = tlsFallbackHosts.has(initialHost);
 
   if (useStealth) {
-    // Step 1: Stealth got-scraping with HTTP/2
+    // Step 1: Stealth got-scraping with HTTP/2 (uses cached TLS fallback flag if host needs it)
     try {
-      const res = await fetchWithGotScraping(targetUrl, true, true);
+      const res = await fetchWithGotScraping(targetUrl, true, !sawTlsError);
       if (res.statusCode >= 200 && res.statusCode < 300) return res;
       if (DEFINITIVE_HTTP_STATUSES.has(res.statusCode)) {
         throw classifyHttpStatus(res.statusCode, res.statusMessage);
@@ -752,7 +763,10 @@ async function fetchRemotePdfSmart(
     } catch (err: any) {
       if (err instanceof ProxyFetchError) throw err;
       if (isHardNetworkError(err)) throwForNetworkError(err, "Failed to reach remote server");
-      if (isTlsError(err)) sawTlsError = true;
+      if (isTlsError(err)) {
+        sawTlsError = true;
+        tlsFallbackHosts.add(initialHost);
+      }
       lastError = err;
     }
 
@@ -771,7 +785,10 @@ async function fetchRemotePdfSmart(
       } catch (err: any) {
         if (err instanceof ProxyFetchError) throw err;
         if (isHardNetworkError(err)) throwForNetworkError(err, "Failed to reach remote server");
-        if (isTlsError(err)) sawTlsError = true;
+        if (isTlsError(err)) {
+          sawTlsError = true;
+          tlsFallbackHosts.add(initialHost);
+        }
         lastError = err;
       }
     }
@@ -789,7 +806,10 @@ async function fetchRemotePdfSmart(
     } catch (err: any) {
       if (err instanceof ProxyFetchError) throw err;
       if (isHardNetworkError(err)) throwForNetworkError(err, "Failed to reach remote server");
-      if (isTlsError(err)) sawTlsError = true;
+      if (isTlsError(err)) {
+        sawTlsError = true;
+        tlsFallbackHosts.add(initialHost);
+      }
       lastError = err;
     }
   }

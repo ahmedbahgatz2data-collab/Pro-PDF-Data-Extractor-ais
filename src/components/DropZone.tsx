@@ -52,13 +52,16 @@ export const DropZone: React.FC<DropZoneProps> = ({
   const [urlInput, setUrlInput] = useState('');
   const [isFetchingUrl, setIsFetchingUrl] = useState(false);
   const [urlStatus, setUrlStatus] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
-  const [downloadMode, setDownloadMode] = useState<'auto' | 'server' | 'browser'>('auto');
+  const [downloadMode, setDownloadMode] = useState<'auto' | 'server' | 'browser'>(() =>
+    typeof window !== 'undefined' && window.desktopAPI?.isDesktop ? 'server' : 'auto'
+  );
   const [stealthMode, setStealthMode] = useState<boolean>(true);
   const [downloadConcurrency, setDownloadConcurrency] = useState<number>(6);
 
-  // Exact URL deduplication (in-flight) & per-host circuit breaker (hosts that timed out on server)
+  // Exact URL deduplication (in-flight) & per-host circuit breaker (reset per batch, trips after 3 consecutive timeouts)
   const inFlightUrlsRef = useRef<Set<string>>(new Set());
   const timedOutHostsRef = useRef<Set<string>>(new Set());
+  const hostTimeoutCountsRef = useRef<Map<string, number>>(new Map());
 
   // Pause / Resume / Cancel states & refs
   const isPausedRef = useRef(false);
@@ -321,6 +324,10 @@ export const DropZone: React.FC<DropZoneProps> = ({
       inFlightUrlsRef.current.add(url);
     }
 
+    // Reset per-host timeout circuit breaker at the start of every fresh batch
+    timedOutHostsRef.current.clear();
+    hostTimeoutCountsRef.current.clear();
+
     isPausedRef.current = false;
     isCancelledRef.current = false;
     setIsPaused(false);
@@ -382,6 +389,7 @@ export const DropZone: React.FC<DropZoneProps> = ({
 
             if (serverRes.ok) {
               response = serverRes;
+              if (host) hostTimeoutCountsRef.current.delete(host);
             } else {
               let errorCode = 'HTTP_ERROR';
               let httpStatus = serverRes.status;
@@ -394,9 +402,13 @@ export const DropZone: React.FC<DropZoneProps> = ({
                 serverErrorMsg = `HTTP ${serverRes.status}: ${serverRes.statusText}`;
               }
 
-              // Per-host circuit breaker: remember hosts timing out on the server
+              // Per-host circuit breaker: trip only after 3 consecutive server timeouts on the same host
               if (errorCode === 'NETWORK_TIMEOUT' && host) {
-                timedOutHostsRef.current.add(host);
+                const nextCount = (hostTimeoutCountsRef.current.get(host) || 0) + 1;
+                hostTimeoutCountsRef.current.set(host, nextCount);
+                if (nextCount >= 3) {
+                  timedOutHostsRef.current.add(host);
+                }
               }
 
               // Fast-fail in server-only mode or on definitive/invalid errors
@@ -420,7 +432,11 @@ export const DropZone: React.FC<DropZoneProps> = ({
               response = directResponse;
             } catch (directErr: any) {
               if (directErr?.name === 'AbortError') throw directErr;
-              throw new Error(serverErrorMsg || directErr?.message || 'CORS or Network Error');
+              const fallbackHint =
+                downloadMode === 'browser'
+                  ? 'CORS blocked in Browser mode — switch to Auto or Server mode (Stealth ON)'
+                  : serverErrorMsg || directErr?.message || 'CORS or Network Error';
+              throw new Error(fallbackHint);
             }
           }
 
@@ -743,6 +759,15 @@ export const DropZone: React.FC<DropZoneProps> = ({
               />
             </label>
           </div>
+
+          {downloadMode === 'browser' && (
+            <div className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/70 text-[11px] text-amber-800 dark:text-amber-200 flex items-center gap-2">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                <b>Browser mode</b> only works for hosts that allow CORS. For corporate hosts like <b>source.z2data.com</b>, switch to <b>Auto</b> or <b>Server</b> mode with <b>Stealth ON</b>.
+              </span>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
             <div className="flex flex-wrap items-center gap-2">
