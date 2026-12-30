@@ -13,6 +13,7 @@ import { ResultsTable } from './components/ResultsTable';
 import {
   extractFastLines,
   extractTablesFromPDF,
+  extractLinksFromPDF,
   parseLineNumbers,
   findAllKeywordMatches,
   exportToXLSX,
@@ -319,7 +320,7 @@ export default function App() {
     }
 
     const rawInput = targetInput.trim();
-    if (!rawInput && extractMode !== 'combined' && extractMode !== 'tables') {
+    if (!rawInput && extractMode !== 'combined' && extractMode !== 'tables' && extractMode !== 'links') {
       alert('Please specify lines or keywords to extract.');
       return;
     }
@@ -350,6 +351,10 @@ export default function App() {
         ? rawInput.split(',').map((k) => k.trim()).filter(Boolean)
         : extractMode === 'combined'
         ? targetKeywordsInput.split(',').map((k) => k.trim()).filter(Boolean)
+        : [];
+    const linkFilters =
+      extractMode === 'links'
+        ? rawInput.split(',').map((f) => f.trim()).filter(Boolean)
         : [];
 
     const totalFiles = metasToUse.length;
@@ -390,7 +395,22 @@ export default function App() {
 
         const fileSourceUrl = meta.sourceUrl || (file as any).sourceUrl || (file as any).url || '';
 
-        if (extractMode === 'tables') {
+        if (extractMode === 'links') {
+          const linkRows = await extractLinksFromPDF(file, scanMode, sharedWorker, linkFilters);
+          if (linkRows.length > 0) {
+            targetRows.push(...linkRows);
+          } else {
+            targetRows.push({
+              'File Name': meta.name,
+              'File URL / Link': fileSourceUrl || '-',
+              'Page': '-',
+              'Link #': 0,
+              'Link Text': '[No matching links found]',
+              'Extracted URL': '-',
+              'Link Type': '-',
+            });
+          }
+        } else if (extractMode === 'tables') {
           const tableRows = await extractTablesFromPDF(file, scanMode, sharedWorker);
           if (tableRows.length > 0) {
             targetRows.push(...tableRows);

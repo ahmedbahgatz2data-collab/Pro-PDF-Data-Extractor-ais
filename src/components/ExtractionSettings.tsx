@@ -1,6 +1,6 @@
 import React from 'react';
 import { ExtractMode, ScanMode, KeywordMatchTarget, KeywordLineSeparator } from '../types';
-import { HelpCircle, Sparkles, Layers, ListFilter, Hash, Tag, CornerDownRight } from 'lucide-react';
+import { HelpCircle, Sparkles, Layers, ListFilter, Hash, Tag, CornerDownRight, Link2 } from 'lucide-react';
 
 interface ExtractionSettingsProps {
   extractMode: ExtractMode;
@@ -70,11 +70,35 @@ export const ExtractionSettings: React.FC<ExtractionSettingsProps> = ({
           <option value="keywords">By Keywords / Labels (e.g. Invoice, Date)</option>
           <option value="combined">✨ Combined (Line Numbers + Keywords)</option>
           <option value="tables">📊 Table Auto-Detect (Spatial Clustering)</option>
+          <option value="links">🔗 Internal Links / Hyperlinks</option>
         </select>
       </div>
 
       {/* Target Inputs */}
-      {extractMode === 'tables' ? (
+      {extractMode === 'links' ? (
+        <div className="space-y-2.5 p-3.5 bg-blue-50/50 dark:bg-blue-950/40 rounded-xl border border-blue-200/80 dark:border-blue-800/60">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-blue-900 dark:text-blue-200">
+            <Link2 className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+            <span>Embedded Hyperlink Extractor</span>
+          </div>
+          <p className="text-xs text-slate-700 dark:text-slate-300">
+            Extracts clickable internal PDF links (such as product names & buttons) together with their visible label text, page number, and full destination URL.
+          </p>
+          <div className="space-y-1 pt-1">
+            <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+              Optional filter (text or URL, comma-separated):
+            </label>
+            <input
+              type="text"
+              value={targetInput}
+              onChange={(e) => onTargetInputChange(e.target.value)}
+              disabled={disabled}
+              placeholder="Leave empty for all links, e.g. farnell.com, /dp/"
+              className="w-full px-3 py-2 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-100 font-mono focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all shadow-xs"
+            />
+          </div>
+        </div>
+      ) : extractMode === 'tables' ? (
         <div className="space-y-2 p-3.5 bg-blue-50/50 dark:bg-blue-950/40 rounded-xl border border-blue-200/80 dark:border-blue-800/60">
           <div className="flex items-center gap-1.5 text-xs font-bold text-blue-900 dark:text-blue-200">
             <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400" />

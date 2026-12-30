@@ -603,6 +603,213 @@ export async function extractTablesFromPDF(
   }
 }
 
+function isSafeLinkUrl(url: string): boolean {
+  const lower = url.trim().toLowerCase();
+  return (
+    lower.startsWith('http://') ||
+    lower.startsWith('https://') ||
+    lower.startsWith('mailto:')
+  );
+}
+
+/**
+ * Extracts clickable PDF hyperlink annotations (with their visible anchor text matched via rect coordinates)
+ * plus any plain-text URLs printed on the page, ordered top-to-bottom per page.
+ */
+export async function extractLinksFromPDF(
+  file: File,
+  scanMode: ScanMode,
+  sharedWorker?: pdfjsLib.PDFWorker,
+  filterTerms: string[] = []
+): Promise<ExtractedRow[]> {
+  let loadingTask: any = null;
+  let pdf: any = null;
+  try {
+    const arrayBuffer = await file.arrayBuffer();
+    const typedArray = new Uint8Array(arrayBuffer);
+
+    if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjsLib.version || '4.0.379'}/build/pdf.worker.min.mjs`;
+    }
+
+    loadingTask = pdfjsLib.getDocument({
+      data: typedArray,
+      worker: sharedWorker,
+      disableFontFace: true,
+      isEvalSupported: false,
+      verbosity: 0,
+      cMapUrl: `https://unpkg.com/pdfjs-dist@${pdfjsLib.version || '4.0.379'}/cmaps/`,
+      cMapPacked: true,
+      standardFontDataUrl: `https://unpkg.com/pdfjs-dist@${pdfjsLib.version || '4.0.379'}/standard_fonts/`,
+    } as any);
+
+    pdf = await loadingTask.promise;
+    const maxPages = scanMode === 'first_page' ? 1 : pdf.numPages;
+    const fileSourceUrl = (file as any).sourceUrl || (file as any).url || '-';
+    const normalizedFilters = filterTerms.map((f) => f.trim().toLowerCase()).filter(Boolean);
+
+    interface CollectedLink {
+      page: number;
+      y: number;
+      x: number;
+      text: string;
+      url: string;
+      type: 'Annotation Link' | 'Text URL';
+    }
+
+    const allLinks: CollectedLink[] = [];
+
+    for (let p = 1; p <= maxPages; p++) {
+      const page = await pdf.getPage(p);
+      try {
+        const [textContent, annotations] = await Promise.all([
+          page.getTextContent(),
+          page.getAnnotations().catch(() => []),
+        ]);
+
+        interface TextBox {
+          str: string;
+          cx: number;
+          cy: number;
+          x: number;
+          y: number;
+        }
+
+        const textBoxes: TextBox[] = [];
+        for (const item of textContent.items as any[]) {
+          if (!item.str || !item.str.trim()) continue;
+          const x = Number(item.transform?.[4] ?? 0);
+          const y = Number(item.transform?.[5] ?? 0);
+          const w = Number(item.width ?? item.str.length * 4);
+          const h = Math.abs(Number(item.height || item.transform?.[3] || item.transform?.[0] || 10));
+          textBoxes.push({
+            str: item.str.trim(),
+            cx: x + w / 2,
+            cy: y + h / 2,
+            x,
+            y,
+          });
+        }
+
+        const pageLinkMap = new Map<string, CollectedLink>();
+
+        // 1. Clickable PDF Link Annotations (matches anchor text via annot.rect bounding box)
+        if (Array.isArray(annotations)) {
+          for (const annot of annotations as any[]) {
+            const rawUrl = String(annot?.url || annot?.unsafeUrl || '').trim();
+            if (!rawUrl || !isSafeLinkUrl(rawUrl)) continue;
+
+            let minX = 0;
+            let minY = 0;
+            let maxX = 0;
+            let maxY = 0;
+            let hasRect = false;
+
+            if (Array.isArray(annot.rect) && annot.rect.length === 4) {
+              minX = Math.min(annot.rect[0], annot.rect[2]);
+              maxX = Math.max(annot.rect[0], annot.rect[2]);
+              minY = Math.min(annot.rect[1], annot.rect[3]);
+              maxY = Math.max(annot.rect[1], annot.rect[3]);
+              hasRect = true;
+            }
+
+            let anchorText = '';
+            if (hasRect) {
+              const pad = 4;
+              const matchedItems = textBoxes
+                .filter(
+                  (tb) =>
+                    tb.cx >= minX - pad &&
+                    tb.cx <= maxX + pad &&
+                    tb.cy >= minY - pad &&
+                    tb.cy <= maxY + pad
+                )
+                .sort((a, b) => (Math.abs(b.y - a.y) > 3 ? b.y - a.y : a.x - b.x));
+              anchorText = matchedItems.map((m) => m.str).join(' ').replace(/\s+/g, ' ').trim();
+            }
+
+            const existing = pageLinkMap.get(rawUrl);
+            const finalText = anchorText || '(image / icon)';
+            if (!existing || (existing.text === '(image / icon)' && anchorText)) {
+              pageLinkMap.set(rawUrl, {
+                page: p,
+                y: hasRect ? maxY : 0,
+                x: hasRect ? minX : 0,
+                text: finalText,
+                url: rawUrl,
+                type: 'Annotation Link',
+              });
+            }
+          }
+        }
+
+        // 2. Visible plain-text URLs not already captured as annotations
+        for (const tb of textBoxes) {
+          const matches = tb.str.match(URL_REGEX);
+          if (!matches) continue;
+          for (const m of matches) {
+            const cleaned = m.trim().replace(/[.,;)]+$/, '');
+            const fullUrl = cleaned.toLowerCase().startsWith('www.') ? `https://${cleaned}` : cleaned;
+            if (!isSafeLinkUrl(fullUrl)) continue;
+            if (!pageLinkMap.has(fullUrl)) {
+              pageLinkMap.set(fullUrl, {
+                page: p,
+                y: tb.y,
+                x: tb.x,
+                text: cleaned,
+                url: fullUrl,
+                type: 'Text URL',
+              });
+            }
+          }
+        }
+
+        const sortedPageLinks = Array.from(pageLinkMap.values()).sort((a, b) =>
+          Math.abs(b.y - a.y) > 3 ? b.y - a.y : a.x - b.x
+        );
+
+        for (const link of sortedPageLinks) {
+          if (normalizedFilters.length > 0) {
+            const haystack = `${link.text} ${link.url}`.toLowerCase();
+            if (!normalizedFilters.some((term) => haystack.includes(term))) {
+              continue;
+            }
+          }
+          allLinks.push(link);
+        }
+      } finally {
+        page.cleanup();
+      }
+
+      await new Promise((r) => setTimeout(r, 0));
+    }
+
+    return allLinks.map((item, idx) => ({
+      'File Name': file.name,
+      'File URL / Link': fileSourceUrl,
+      'Page': item.page,
+      'Link #': idx + 1,
+      'Link Text': item.text,
+      'Extracted URL': item.url,
+      'Link Type': item.type,
+    }));
+  } catch (err: any) {
+    console.error('Link extraction failed for file:', file.name, err);
+    throw err;
+  } finally {
+    try {
+      if (pdf && typeof pdf.destroy === 'function') {
+        await pdf.destroy();
+      }
+      if (loadingTask && typeof loadingTask.destroy === 'function') {
+        await loadingTask.destroy();
+      }
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+}
+
 export function exportToXLSX(data: ExtractedRow[], filenamePrefix: string = 'PDF_Report'): void {
   if (!data || !data.length) {
     alert('No extracted data to download. Please process files first.');

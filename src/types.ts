@@ -1,4 +1,4 @@
-export type ExtractMode = 'line_numbers' | 'keywords' | 'combined' | 'tables';
+export type ExtractMode = 'line_numbers' | 'keywords' | 'combined' | 'tables' | 'links';
 export type ScanMode = 'first_page' | 'all_pages';
 export type KeywordMatchTarget = 'smart' | 'next_line' | 'prev_line' | 'same_line';
 export type KeywordLineSeparator = 'newline' | 'space' | 'pipe';
